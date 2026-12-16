@@ -4,15 +4,15 @@ requires = ["hatchling"]
 
 [dependency-groups]
 dev = [
-  "commitizen>=4.19.4",
+  "commitizen>=4.20.1",
   "cz-path>=0.0.7",
   "mypy>=2.4.1",
   "ruff==0.17.6",
-  "ty>=0.0.107",
+  "ty>=1.3.0",
   "types-beautifulsoup4>=4.12.0.20250516",
-  "types-pyyaml>=6.0.12.20261113",
-  "types-ratelimit>=2.2.0.20260508",
-  "types-tabulate>=0.10.0.20261006",
+  "types-pyyaml>=6.0.12.20261206",
+  "types-ratelimit>=2.2.0.20261202",
+  "types-tabulate>=0.10.0.20261206",
   "yapf>=0.43.0"
 ]
 docs = [
@@ -57,8 +57,8 @@ dependencies = [
   "keyring>=25.7.0",
   "mutagen>=1.48.1",
   "niquests>=3.21.3",
-  "platformdirs>=4.14.7",
-  "pyyaml>=6.0.3",
+  "platformdirs>=4.14.10",
+  "pyyaml>=6.0.4",
   "ratelimit>=2.2.1",
   "tabulate>=0.10.0",
   "typing-extensions>=4.16.0",
