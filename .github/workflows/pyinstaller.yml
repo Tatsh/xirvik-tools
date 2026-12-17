@@ -183,21 +183,22 @@ jobs:
 
           def build(requirement: str, dest: Path, *, cross: bool) -> Path:
               name = requirement.partition('==')[0]
-              env = os.environ | {'MACOSX_DEPLOYMENT_TARGET': '11.0'}
-              if cross:
-                  env |= {
-                      'ARCHFLAGS': '-arch x86_64',
-                      'CARGO_BUILD_TARGET': 'x86_64-apple-darwin',
-                      '_PYTHON_HOST_PLATFORM': 'macosx-11.0-x86_64',
-                  }
-              if cross and name == 'cryptography':
-                  env |= {
-                      'OPENSSL_STATIC': '1',
-                      'X86_64_APPLE_DARWIN_OPENSSL_DIR': str(build_x86_64_openssl()),
-                  }
+              arch = 'x86_64' if cross else 'arm64'
+              env = os.environ | {
+                  'ARCHFLAGS': f'-arch {arch}',
+                  'CARGO_BUILD_TARGET': f'{"x86_64" if cross else "aarch64"}-apple-darwin',
+                  'MACOSX_DEPLOYMENT_TARGET': '11.0',
+                  '_PYTHON_HOST_PLATFORM': f'macosx-11.0-{arch}',
+              }
+              if name == 'cryptography':
+                  # A dynamic OpenSSL would be a thin dylib in the bundle.
+                  openssl = (build_x86_64_openssl() if cross else sp.run(
+                      ('brew', '--prefix', 'openssl@3'), capture_output=True, check=True,
+                      text=True).stdout.strip())
+                  env |= {'OPENSSL_DIR': str(openssl), 'OPENSSL_STATIC': '1'}
               dest.mkdir(parents=True, exist_ok=True)
-              sp.run((sys.executable, '-m', 'pip', 'wheel', '--no-deps', '--no-binary', name, '--wheel-dir',
-                      str(dest), requirement),
+              sp.run((sys.executable, '-m', 'pip', 'wheel', '--no-cache-dir', '--no-deps', '--no-binary',
+                      name, '--wheel-dir', str(dest), requirement),
                      check=True,
                      env=env)
               return next(dest.glob('*.whl'))
