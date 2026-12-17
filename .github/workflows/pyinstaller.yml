@@ -67,7 +67,7 @@ jobs:
         run: |
           python_path=$(python -c 'import sys; print(sys.executable)')
           lipo "${python_path}" -verify_arch arm64 x86_64
-          echo "UV_PYTHON=${python_path}" >> "$GITHUB_ENV"
+          uv venv --python "${python_path}"
           echo 'UV_PYTHON_PREFERENCE=only-system' >> "$GITHUB_ENV"
           python -m pip install delocate
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
