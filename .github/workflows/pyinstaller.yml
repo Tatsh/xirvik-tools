@@ -66,7 +66,7 @@ jobs:
         name: 'Prepare universal2 build'
         run: |
           python_path=$(python -c 'import sys; print(sys.executable)')
-          lipo -verify_arch arm64 x86_64 "${python_path}"
+          lipo "${python_path}" -verify_arch arm64 x86_64
           echo "UV_PYTHON=${python_path}" >> "$GITHUB_ENV"
           echo 'UV_PYTHON_PREFERENCE=only-system' >> "$GITHUB_ENV"
           python -m pip install delocate
@@ -85,7 +85,7 @@ jobs:
       - if: runner.os == 'macOS'
         name: 'Merge native dependencies into universal2 wheels'
         run: |
-          lipo -verify_arch arm64 x86_64 .venv/bin/python
+          lipo .venv/bin/python -verify_arch arm64 x86_64
           python - <<'EOF'
           from __future__ import annotations
 
@@ -365,7 +365,7 @@ jobs:
             if [[ "${file}" == dist/index.*js ]]; then
               continue
             fi
-            lipo -verify_arch arm64 x86_64 "${file}"
+            lipo "${file}" -verify_arch arm64 x86_64
           done
         shell: 'bash'
       - if: matrix.os == 'macos-15'
