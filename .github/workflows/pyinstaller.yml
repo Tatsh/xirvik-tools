@@ -132,11 +132,13 @@ jobs:
               return False
 
 
-          def download(requirement: str, platform: str, dest: Path) -> Path | None:
+          def download(requirement: str, platform: str, dest: Path, abi: str | None = None) -> Path | None:
               dest.mkdir(parents=True, exist_ok=True)
+              abi_args = ('--abi', abi) if abi else ()
               result = sp.run((sys.executable, '-m', 'pip', 'download', '--quiet', '--no-deps',
                                '--only-binary=:all:', '--implementation', 'cp', '--python-version',
-                               PYTHON_VERSION, '--platform', platform, '--dest', str(dest), requirement),
+                               PYTHON_VERSION, '--platform', platform, *abi_args, '--dest', str(dest),
+                               requirement),
                               check=False)
               if result.returncode != 0:
                   return None
@@ -198,7 +200,16 @@ jobs:
                   name = canonical(dist.metadata['Name'])
                   requirement = f'{name}=={dist.version}'
                   with tempfile.TemporaryDirectory(dir=WORK) as tmp:
-                      x86_64 = download(requirement, 'macosx_15_0_x86_64', Path(tmp, 'x86_64'))
+                      arm64 = (download(requirement, 'macosx_15_0_arm64', Path(tmp, 'arm64'))
+                               or build(requirement, Path(tmp, 'arm64-build'), cross=False))
+                      if 'universal2' in arm64.name:
+                          print(f'Using {arm64.name}.')
+                          shutil.copy2(arm64, fused_dir)
+                          continue
+                      # Both halves must use the same ABI tag, or their extension modules have different
+                      # file names and the merged wheel has two thin modules.
+                      abi = arm64.name.split('-')[-2]
+                      x86_64 = download(requirement, 'macosx_15_0_x86_64', Path(tmp, 'x86_64'), abi)
                       if x86_64 is None and name not in runtime:
                           print(f'Skipping {requirement}; it is not a runtime dependency.')
                           continue
@@ -207,9 +218,6 @@ jobs:
                           print(f'Using {x86_64.name}.')
                           shutil.copy2(x86_64, fused_dir)
                           continue
-                      arm64 = download(requirement, 'macosx_15_0_arm64', Path(tmp, 'arm64'))
-                      if arm64 is None:
-                          arm64 = build(requirement, Path(tmp, 'arm64-build'), cross=False)
                       print(f'Merging {arm64.name} and {x86_64.name}.')
                       sp.run(('delocate-merge', '--wheel-dir', str(fused_dir), str(arm64), str(x86_64)),
                              check=True)
