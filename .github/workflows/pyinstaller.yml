@@ -66,6 +66,7 @@ jobs:
         name: 'Prepare universal2 build'
         run: |
           python_path=$(python -c 'import sys; print(sys.executable)')
+          echo "${python_path}: $(lipo -archs "${python_path}")"
           lipo "${python_path}" -verify_arch arm64 x86_64
           uv venv --python "${python_path}"
           echo 'UV_PYTHON_PREFERENCE=only-system' >> "$GITHUB_ENV"
@@ -85,6 +86,7 @@ jobs:
       - if: runner.os == 'macOS'
         name: 'Merge native dependencies into universal2 wheels'
         run: |
+          echo ".venv/bin/python: $(lipo -archs .venv/bin/python)"
           lipo .venv/bin/python -verify_arch arm64 x86_64
           python - <<'EOF'
           from __future__ import annotations
@@ -395,6 +397,7 @@ jobs:
             if [[ "${file}" == dist/index.*js ]]; then
               continue
             fi
+            echo "${file}: $(lipo -archs "${file}")"
             lipo "${file}" -verify_arch arm64 x86_64
           done
         shell: 'bash'
