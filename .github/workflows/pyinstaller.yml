@@ -138,7 +138,10 @@ jobs:
                                '--only-binary=:all:', '--implementation', 'cp', '--python-version',
                                PYTHON_VERSION, '--platform', platform, '--dest', str(dest), requirement),
                               check=False)
-              return next(dest.glob('*.whl'), None) if result.returncode == 0 else None
+              if result.returncode != 0:
+                  return None
+              wheel = next(dest.glob('*.whl'), None)
+              return None if wheel is None or wheel.name.endswith('-none-any.whl') else wheel
 
 
           def build_x86_64_openssl() -> Path:
@@ -278,7 +281,7 @@ jobs:
           if [[ -n "${OPENSSL_DIR:-}" ]]; then
               openssl_args=(--add-binary "${OPENSSL_DIR}/bin/*.dll;.")
           fi
-          uv run pyinstaller --log-level ERROR --onefile -n "${script_name}" --optimize 1 \
+          uv run --no-sync pyinstaller --log-level ERROR --onefile -n "${script_name}" --optimize 1 \
             --hidden-import colorlog \
             --collect-submodules xirvik \
             --collect-data binaryornot \
