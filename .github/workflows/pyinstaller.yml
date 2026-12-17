@@ -94,6 +94,7 @@ jobs:
           import json
           import os
           import re
+          import shutil
           import subprocess as sp
           import sys
           import tarfile
@@ -196,11 +197,15 @@ jobs:
                   if dist is None or not is_thin(dist):
                       continue
                   with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+                      x86_64 = (download(requirement, 'macosx_15_0_x86_64', Path(tmp, 'x86_64'))
+                                or build(requirement, Path(tmp, 'x86_64-build'), cross=True))
+                      if 'universal2' in x86_64.name:
+                          print(f'Using {x86_64.name}.')
+                          shutil.copy2(x86_64, fused_dir)
+                          continue
                       arm64 = download(requirement, 'macosx_15_0_arm64', Path(tmp, 'arm64'))
                       if arm64 is None:
                           arm64 = build(requirement, Path(tmp, 'arm64-build'), cross=False)
-                      x86_64 = (download(requirement, 'macosx_15_0_x86_64', Path(tmp, 'x86_64'))
-                                or build(requirement, Path(tmp, 'x86_64-build'), cross=True))
                       print(f'Merging {arm64.name} and {x86_64.name}.')
                       sp.run(('delocate-merge', '--wheel-dir', str(fused_dir), str(arm64), str(x86_64)),
                              check=True)

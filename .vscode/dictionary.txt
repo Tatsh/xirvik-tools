@@ -158,6 +158,7 @@ setsettings
 shellcheck
 shellformat
 shopt
+shutil
 signtool
 sindex
 snapcore
