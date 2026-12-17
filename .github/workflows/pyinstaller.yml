@@ -188,17 +188,18 @@ jobs:
           def main() -> None:
               fused_dir = WORK / 'fused'
               fused_dir.mkdir(parents=True, exist_ok=True)
-              installed = {
-                  canonical(dist.metadata['Name']): dist
-                  for dist in importlib.metadata.distributions(path=[str(SITE_PACKAGES)])
-              }
-              for requirement in runtime_requirements():
-                  dist = installed.get(canonical(requirement.partition('==')[0]))
-                  if dist is None or not is_thin(dist):
+              runtime = {canonical(requirement.partition('==')[0]) for requirement in runtime_requirements()}
+              for dist in importlib.metadata.distributions(path=[str(SITE_PACKAGES)]):
+                  if not is_thin(dist):
                       continue
+                  name = canonical(dist.metadata['Name'])
+                  requirement = f'{name}=={dist.version}'
                   with tempfile.TemporaryDirectory(dir=WORK) as tmp:
-                      x86_64 = (download(requirement, 'macosx_15_0_x86_64', Path(tmp, 'x86_64'))
-                                or build(requirement, Path(tmp, 'x86_64-build'), cross=True))
+                      x86_64 = download(requirement, 'macosx_15_0_x86_64', Path(tmp, 'x86_64'))
+                      if x86_64 is None and name not in runtime:
+                          print(f'Skipping {requirement}; it is not a runtime dependency.')
+                          continue
+                      x86_64 = x86_64 or build(requirement, Path(tmp, 'x86_64-build'), cross=True)
                       if 'universal2' in x86_64.name:
                           print(f'Using {x86_64.name}.')
                           shutil.copy2(x86_64, fused_dir)
