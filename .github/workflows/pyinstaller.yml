@@ -161,8 +161,8 @@ jobs:
               return wheel
 
 
-          def build_x86_64_openssl() -> Path:
-              prefix = WORK / 'openssl-x86_64'
+          def build_openssl(arch: str) -> Path:
+              prefix = WORK / f'openssl-{arch}'
               if prefix.exists():
                   return prefix
               info = json.loads(
@@ -170,11 +170,15 @@ jobs:
                          text=True).stdout)
               url = info['formulae'][0]['urls']['stable']['url']
               archive = WORK / 'openssl.tar.gz'
-              sp.run(('curl', '-fsSL', '-o', str(archive), url), check=True)
+              if not archive.exists():
+                  sp.run(('curl', '-fsSL', '-o', str(archive), url), check=True)
+              extract_dir = WORK / f'openssl-src-{arch}'
               with tarfile.open(archive) as tar:
-                  tar.extractall(WORK, filter='data')
-              source = next(WORK.glob('openssl-*/Configure')).parent
-              sp.run(('./Configure', 'darwin64-x86_64-cc', 'no-shared', 'no-tests',
+                  tar.extractall(extract_dir, filter='data')
+              source = next(extract_dir.glob('openssl-*/Configure')).parent
+              # no-module builds the legacy provider into libcrypto. As a loadable module it would be
+              # looked up at a path of the build machine, and cryptography would warn on every start.
+              sp.run(('./Configure', f'darwin64-{arch}-cc', 'no-module', 'no-shared', 'no-tests',
                       f'--prefix={prefix}', '--libdir=lib'),
                      check=True,
                      cwd=source)
@@ -194,10 +198,7 @@ jobs:
               }
               if name == 'cryptography':
                   # A dynamic OpenSSL would be a thin dylib in the bundle.
-                  openssl = (build_x86_64_openssl() if cross else sp.run(
-                      ('brew', '--prefix', 'openssl@3'), capture_output=True, check=True,
-                      text=True).stdout.strip())
-                  env |= {'OPENSSL_DIR': str(openssl), 'OPENSSL_STATIC': '1'}
+                  env |= {'OPENSSL_DIR': str(build_openssl(arch)), 'OPENSSL_STATIC': '1'}
               dest.mkdir(parents=True, exist_ok=True)
               sp.run((sys.executable, '-m', 'pip', 'wheel', '--no-cache-dir', '--no-deps', '--no-binary',
                       name, '--wheel-dir', str(dest), requirement),

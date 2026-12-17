@@ -82,6 +82,7 @@ lastexitcode
 launchable
 lextudio
 lftp
+libcrypto
 libera
 libjsonnet
 librsvg
