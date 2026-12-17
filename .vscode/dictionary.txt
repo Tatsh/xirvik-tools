@@ -8,6 +8,8 @@ apost
 appdir
 appimage
 appinfo
+archflags
+archs
 argcomplete
 asctime
 asyncio
@@ -37,6 +39,7 @@ dataclasses
 datatable
 datatables
 debugpy
+delocate
 dets
 diskspace
 docstrings
@@ -51,6 +54,7 @@ esac
 esbenp
 esbonio
 excinfo
+extractall
 fastresume
 filevers
 flabel
@@ -80,6 +84,7 @@ libjsonnet
 librsvg
 libsonnet
 linters
+lipo
 manylinux
 mktemp
 modindex
@@ -137,10 +142,12 @@ referer
 regen
 reqtimeout
 resp
+returncode
 ripgreprc
 rstcheck
 rsvg
 rtorrent
+rustup
 sbclaude
 schemafile
 sdist
@@ -160,6 +167,7 @@ speedintitle
 speedlistdl
 speedlistul
 sphinxcontrib
+splitlines
 statusline
 syft
 tablefmt
