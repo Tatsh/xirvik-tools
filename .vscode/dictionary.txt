@@ -33,6 +33,7 @@ commitizen
 conftest
 coveragerc
 coverallsapp
+cpython
 ctypes
 dashcam
 dataclasses
@@ -65,6 +66,8 @@ functools
 genindex
 globaltoc
 handoff
+hashlib
+hexdigest
 hostshare
 hoverxref
 htmlcov
@@ -142,7 +145,6 @@ referer
 regen
 reqtimeout
 resp
-returncode
 ripgreprc
 rstcheck
 rsvg
@@ -187,6 +189,9 @@ undraft
 undrafted
 unexpectedru
 unidecode
+urllib
+urlopen
+urlretrieve
 userprofile
 vendored
 venv

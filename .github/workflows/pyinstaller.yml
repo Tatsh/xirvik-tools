@@ -90,6 +90,7 @@ jobs:
           from __future__ import annotations
 
           from pathlib import Path
+          import hashlib
           import importlib.metadata
           import json
           import os
@@ -99,6 +100,10 @@ jobs:
           import sys
           import tarfile
           import tempfile
+          import urllib.request
+
+          from packaging import tags
+          from packaging.utils import parse_wheel_filename
 
           PYTHON_VERSION = f'{sys.version_info.major}.{sys.version_info.minor}'
           SITE_PACKAGES = Path(f'.venv/lib/python{PYTHON_VERSION}/site-packages')
@@ -132,18 +137,26 @@ jobs:
               return False
 
 
-          def download(requirement: str, platform: str, dest: Path, abi: str | None = None) -> Path | None:
-              dest.mkdir(parents=True, exist_ok=True)
-              abi_args = ('--abi', abi) if abi else ()
-              result = sp.run((sys.executable, '-m', 'pip', 'download', '--quiet', '--no-deps',
-                               '--only-binary=:all:', '--implementation', 'cp', '--python-version',
-                               PYTHON_VERSION, '--platform', platform, *abi_args, '--dest', str(dest),
-                               requirement),
-                              check=False)
-              if result.returncode != 0:
+          def download(requirement: str, arch: str, dest: Path, abi: str | None = None) -> Path | None:
+              name, _, version = requirement.partition('==')
+              with urllib.request.urlopen(f'https://pypi.org/pypi/{name}/{version}/json') as response:
+                  files = json.load(response)['urls']
+              supported = tags.cpython_tags(python_version=sys.version_info[:2],
+                                            abis=[abi] if abi else None,
+                                            platforms=tags.mac_platforms((15, 0), arch))
+              rank = {tag: index for index, tag in enumerate(supported)}
+              candidates = [(min(rank[tag] for tag in file_tags if tag in rank), file)
+                            for file in files if file['filename'].endswith('.whl')
+                            if (file_tags := parse_wheel_filename(file['filename'])[3]) & rank.keys()]
+              if not candidates:
                   return None
-              wheel = next(dest.glob('*.whl'), None)
-              return None if wheel is None or wheel.name.endswith('-none-any.whl') else wheel
+              file = min(candidates, key=lambda candidate: candidate[0])[1]
+              dest.mkdir(parents=True, exist_ok=True)
+              wheel = dest / file['filename']
+              urllib.request.urlretrieve(file['url'], wheel)
+              if hashlib.sha256(wheel.read_bytes()).hexdigest() != file['digests']['sha256']:
+                  raise ValueError(f'Checksum mismatch for {wheel.name}.')
+              return wheel
 
 
           def build_x86_64_openssl() -> Path:
@@ -200,24 +213,23 @@ jobs:
                   name = canonical(dist.metadata['Name'])
                   requirement = f'{name}=={dist.version}'
                   with tempfile.TemporaryDirectory(dir=WORK) as tmp:
-                      arm64 = (download(requirement, 'macosx_15_0_arm64', Path(tmp, 'arm64'))
-                               or build(requirement, Path(tmp, 'arm64-build'), cross=False))
-                      if 'universal2' in arm64.name:
-                          print(f'Using {arm64.name}.')
-                          shutil.copy2(arm64, fused_dir)
-                          continue
+                      arm64 = download(requirement, 'arm64', Path(tmp, 'arm64'))
                       # Both halves must use the same ABI tag, or their extension modules have different
                       # file names and the merged wheel has two thin modules.
-                      abi = arm64.name.split('-')[-2]
-                      x86_64 = download(requirement, 'macosx_15_0_x86_64', Path(tmp, 'x86_64'), abi)
-                      if x86_64 is None and name not in runtime:
-                          print(f'Skipping {requirement}; it is not a runtime dependency.')
+                      x86_64 = (download(requirement, 'x86_64', Path(tmp, 'x86_64'),
+                                         arm64.name.split('-')[-2]) if arm64 else None)
+                      if universal2 := next((wheel for wheel in (arm64, x86_64)
+                                             if wheel and 'universal2' in wheel.name), None):
+                          print(f'Using {universal2.name}.')
+                          shutil.copy2(universal2, fused_dir)
                           continue
-                      x86_64 = x86_64 or build(requirement, Path(tmp, 'x86_64-build'), cross=True)
-                      if 'universal2' in x86_64.name:
-                          print(f'Using {x86_64.name}.')
-                          shutil.copy2(x86_64, fused_dir)
-                          continue
+                      if arm64 is None or x86_64 is None:
+                          if name not in runtime:
+                              print(f'Skipping {requirement}; it is not a runtime dependency.')
+                              continue
+                          # Building both halves from the same source gives matching module names.
+                          arm64 = build(requirement, Path(tmp, 'arm64-build'), cross=False)
+                          x86_64 = build(requirement, Path(tmp, 'x86_64-build'), cross=True)
                       print(f'Merging {arm64.name} and {x86_64.name}.')
                       sp.run(('delocate-merge', '--wheel-dir', str(fused_dir), str(arm64), str(x86_64)),
                              check=True)
