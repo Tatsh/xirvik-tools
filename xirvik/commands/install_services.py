@@ -48,7 +48,7 @@ def install_services(directories: tuple[Path, ...],
                      *,
                      debug: bool = False,
                      interval: int = 2) -> None:
-    """Install the xirvik-start-torrents service."""  # ruff:ignore[docstring-missing-exception]
+    """Install the xirvik-start-torrents service."""  # ruff:ignore[undocumented-raised-exception]
     setup_logging(debug=debug, loggers={'urllib3.util.retry': {'level': 'WARNING'}, 'xirvik': {}})
     if IS_WINDOWS:
         click.echo('This command is not supported on Windows.')

@@ -41,7 +41,7 @@ class ListTorrentsError(Exception):
 FIRST_YEAR_XIRVIK = 2009
 
 
-class ruTorrentClient:  # ruff:ignore[invalid-class-name]
+class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
     """
     ruTorrent client class.
 

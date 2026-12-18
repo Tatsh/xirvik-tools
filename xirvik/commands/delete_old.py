@@ -59,7 +59,7 @@ def main(
         days: int = 14,
         backoff_factor: int = 1,
         sleep_time: int = 10,
-        config: str | None = None,  # ruff:ignore[unused-function-argument]
+        config: str | None = None,  # ruff:ignore[unused-function-parameter]
         *,
         debug: bool = False,
         ignore_ratio: bool = False,
