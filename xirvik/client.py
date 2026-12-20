@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from functools import cached_property
-from http import HTTPStatus
 from netrc import netrc
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ForwardRef, Literal, Self, cast, overload
@@ -103,18 +102,16 @@ def _netrc_credentials(netrc_path: str | Path, hostname: str,
             return None
 
 
-def _is_login_rejection(status_code: int | None, location: object) -> bool:
-    if status_code in {HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN}:
-        return True
-    return (status_code is not None
-            and HTTPStatus.MULTIPLE_CHOICES <= status_code < HTTPStatus.BAD_REQUEST
-            and urlsplit(str(location or '')).path == LOGIN_PATH)
+def _failed(response: niquests.Response) -> bool:
+    return not response.ok or any(
+        'login' in urlsplit(str((r.headers and r.headers.get('Location')) or '')).path.lower()
+        for r in response.history)
 
 
 class _LoginRefreshingSession(AsyncSession):
-    def __init__(self, refresh_rejected_login: Callable[[], Awaitable[bool]]) -> None:
+    def __init__(self, log_in_again: Callable[[], Awaitable[None]]) -> None:
         super().__init__()
-        self._refresh_rejected_login = refresh_rejected_login
+        self._log_in_again = log_in_again
 
     # AsyncSession makes the synchronous Session.send asynchronous. Mypy cannot express the
     # change as a compatible override.
@@ -133,12 +130,10 @@ class _LoginRefreshingSession(AsyncSession):
         response = cast('niquests.Response | AsyncResponse', await super().send(request, **kwargs))
         # Each redirect hop is sent through here again with redirects disabled. Only the outermost
         # call sees the whole chain.
-        if (not kwargs.get('allow_redirects', True) or not any(
-                _is_login_rejection(r.status_code,
-                                    r.headers.get('Location') if r.headers else None)
-                for r in (*response.history, response))
-                or not await self._refresh_rejected_login()):
+        if (not kwargs.get('allow_redirects', True)
+                or urlsplit(request.url or '').path == LOGIN_PATH or not _failed(response)):
             return response
+        await self._log_in_again()
         retry = request.copy()
         # A prepared request always has headers. Otherwise prepare_cookies() fails.
         cast('CaseInsensitiveDict[str | bytes, str | bytes]', retry.headers).pop('Cookie', None)
@@ -214,10 +209,9 @@ class XirvikClient:
                       redirect=False,
                       backoff_factor=backoff_factor)
         self._http_adapter = AsyncHTTPAdapter(max_retries=cast('Any', retry))
-        self._session = _LoginRefreshingSession(self._refresh_rejected_login)
+        self._session = _LoginRefreshingSession(self._log_in_again)
         self._session.mount('http://', self._http_adapter)
         self._session.mount('https://', self._http_adapter)
-        self._using_cached_cookie = False
 
     async def aclose(self) -> None:
         """Close the underlying HTTP session and release resources."""
@@ -228,10 +222,10 @@ class XirvikClient:
         Log in to the dashboard. The session cookie is stored for subsequent requests.
 
         If a session cookie that has not expired is cached in :py:attr:`cookie_cache_path`, it
-        is used instead and no login request is made. After a successful login, the session
-        cookie is written to the cache with mode ``0600``. If the server later rejects a cached
-        cookie (HTTP 401, HTTP 403, or a redirect to the login page), the client logs in again
-        and repeats the request once.
+        is used instead and no login request is made. After a successful login, a session cookie
+        with an expiry is written to the cache with mode ``0600``. If a later request fails (an
+        HTTP error status or a redirect to a login page), the client discards the cookie, logs
+        in again, and repeats the request once.
 
         The method is called automatically when the client is used as an async context manager.
 
@@ -242,7 +236,6 @@ class XirvikClient:
         """
         if await self._load_cached_cookie():
             log.debug('Using cached session cookie from `%s`.', self.cookie_cache_path)
-            self._using_cached_cookie = True
             return
         r = await self._session.post(self.login_uri, auth=self.auth)
         r.raise_for_status()
@@ -253,8 +246,10 @@ class XirvikClient:
             raise LoginError(msg) from e
         if not isinstance(data, dict) or not data.get('ok'):
             raise LoginError(msg)
-        if (SESSION_COOKIE_NAME not in self._session.cookies.get_dict()
-                and (token := data.get('token'))):
+        if not self._session.cookies.get_dict().get(SESSION_COOKIE_NAME):
+            if not (token := data.get('token')):
+                msg = f'Login for user `{self.name}` returned no session cookie or token.'
+                raise LoginError(msg)
             log.debug('Login response did not set a session cookie. Using the token from the body.')
             cast('Any', self._session.cookies).set(SESSION_COOKIE_NAME,
                                                    str(token),
@@ -263,21 +258,17 @@ class XirvikClient:
                                                    secure=True)
         await self._save_cookie()
 
-    async def _refresh_rejected_login(self) -> bool:
-        if not self._using_cached_cookie:
-            return False
-        log.debug('Cached session cookie was rejected. Logging in again.')
-        self._using_cached_cookie = False
+    async def _log_in_again(self) -> None:
+        log.debug('Request failed. Logging in again.')
         await anyio.Path(self.cookie_cache_path).unlink(missing_ok=True)
         self._session.cookies.clear()
         await self.login()
-        return True
 
     async def _load_cached_cookie(self) -> bool:
         try:
             saved: SavedCookie = json.loads(await anyio.Path(
                 self.cookie_cache_path).read_text(encoding='utf-8'))
-            if saved['expires'] is not None and saved['expires'] <= time.time():
+            if saved['expires'] is None or saved['expires'] <= time.time():
                 return False
             cast('Any', self._session.cookies).set(saved['name'],
                                                    saved['value'],
@@ -290,9 +281,11 @@ class XirvikClient:
         return True
 
     async def _save_cookie(self) -> None:
-        cookie = next((c for c in self._session.cookies if c.name == SESSION_COOKIE_NAME), None)
-        if cookie is None or not cookie.value:
-            log.debug('No session cookie to cache.')
+        cookie = next(c for c in self._session.cookies if c.name == SESSION_COOKIE_NAME)
+        # A cookie with no expiry ends with the session. The server may invalidate the cookie at
+        # any time.
+        if cookie.expires is None:
+            log.debug('Session cookie has no expiry. Not caching it.')
             return
         path = anyio.Path(self.cookie_cache_path)
         await path.parent.mkdir(parents=True, exist_ok=True)
@@ -303,7 +296,7 @@ class XirvikClient:
                                                      name=cookie.name,
                                                      path=cookie.path,
                                                      secure=cookie.secure,
-                                                     value=cookie.value),
+                                                     value=cast('str', cookie.value)),
                                          indent=2,
                                          sort_keys=True),
                               encoding='utf-8')
@@ -409,18 +402,28 @@ class ruTorrentClient(XirvikClient):  # ruff:ignore[non-camel-case-class-name]
         Raises
         ------
         ListTorrentsError
-            If the response is not as expected.
+            If the response still has no torrent data after the client logs in again.
         """
-        r = await self._session.post(self.multirpc_action_uri,
-                                     data={
-                                         'mode': 'list',
-                                         'cmd': 'd.custom=seedingtime'
-                                     })
-        r.raise_for_status()
-        possible_dict = cast('dict[str, list[Any]]', r.json()['t'])
-        if not hasattr(possible_dict, 'items'):
+        for attempt in range(2):
+            r = await self._session.post(self.multirpc_action_uri,
+                                         data={
+                                             'mode': 'list',
+                                             'cmd': 'd.custom=seedingtime'
+                                         })
+            r.raise_for_status()
+            data = r.json()
+            possible_dict = cast('dict[str, list[Any]]',
+                                 data.get('t') if isinstance(data, dict) else data)
+            if hasattr(possible_dict, 'items'):
+                break
             log.debug('Returned: %s', possible_dict)
-            msg = f'Unexpected type in response: {type(possible_dict)}'
+            # ruTorrent replies with an empty list and HTTP 200 when the session is not
+            # authenticated.
+            if attempt == 0:
+                await self._log_in_again()
+        else:
+            msg = ('ruTorrent returned no torrent data after logging in again. Authentication may '
+                   'not be working.')
             raise ListTorrentsError(msg)
         annots = inspect.get_annotations(TorrentInfo)
         for hash_, x in possible_dict.items():
@@ -658,25 +661,19 @@ class ruTorrentClient(XirvikClient):  # ruff:ignore[non-camel-case-class-name]
 
         Use the remove() method to remove the torrent but keep the data.
 
-        Returns if successful. Faults are converted to :py:class:`xmlrpc.Fault` exceptions.
+        Returns if successful. Faults are converted to :py:class:`~xmlrpc.client.Fault`
+        exceptions. If the request fails at the HTTP level, the client logs in again and repeats
+        the request once.
 
         Parameters
         ----------
         hash\_ : str
             Hash of the torrent.
-
-        Raises
-        ------
-        xmlrpc.client.ProtocolError
-            If the request fails at the HTTP level. A rejected cached session cookie is refreshed
-            and the request repeated once before the error is raised.
         """
         try:
             await run_sync(self._delete_sync, hash_)
-        except xmlrpc.ProtocolError as e:
-            if (not _is_login_rejection(e.errcode, e.headers.get('Location'))
-                    or not await self._refresh_rejected_login()):
-                raise
+        except xmlrpc.ProtocolError:
+            await self._log_in_again()
             await run_sync(self._delete_sync, hash_)
 
     def _delete_sync(self, hash_: str) -> None:

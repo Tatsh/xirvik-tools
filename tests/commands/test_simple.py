@@ -84,7 +84,8 @@ def test_start_torrents_error_uploading(login_route: MockRoute, runner: CliRunne
     assert runner.invoke(xirvik,
                          ('rtorrent', 'add', '-H', 'machine.com', str(Path.home()))).exit_code == 0
     assert torrent.is_file()
-    assert route.call_count == 1
+    assert login_route.call_count == 2
+    assert route.call_count == 2
 
 
 def test_start_torrents_start_stopped(login_route: MockRoute, runner: CliRunner,
@@ -128,7 +129,8 @@ def test_add_ftp_user_error(login_route: MockRoute, runner: CliRunner, niquests_
         'https://machine.com:443/userpanel/index.php/ftp_users/add_user').respond(500)
     assert runner.invoke(
         xirvik, ('ftp', 'add-user', '-H', 'machine.com', 'newuser', 'new_pass')).exit_code != 0
-    assert route.call_count == 1
+    assert login_route.call_count == 2
+    assert route.call_count == 2
 
 
 def test_delete_ftp_user(login_route: MockRoute, runner: CliRunner, niquests_mock: MockRouter,
@@ -152,7 +154,8 @@ def test_delete_ftp_user_error(login_route: MockRoute, runner: CliRunner, niques
                               'bmV3dXNlcg==').respond(500)  # cspell: disable-line
     assert runner.invoke(xirvik,
                          ('ftp', 'delete-user', '-H', 'machine.com', 'newuser')).exit_code != 0
-    assert route.call_count == 1
+    assert login_route.call_count == 2
+    assert route.call_count == 2
 
 
 def test_list_ftp_users(login_route: MockRoute, runner: CliRunner, niquests_mock: MockRouter,
@@ -205,7 +208,8 @@ def test_authorize_ip_error(login_route: MockRoute, runner: CliRunner, niquests_
     route = niquests_mock.get('https://machine.com:443/userpanel/index.php/virtual_machine/'
                               'authorize_ip').respond(500)
     assert runner.invoke(xirvik, ('vm', 'authorize-ip', '-H', 'machine.com')).exit_code != 0
-    assert route.call_count == 1
+    assert login_route.call_count == 2
+    assert route.call_count == 2
 
 
 class MinimalTorrentDict(NamedTuple):

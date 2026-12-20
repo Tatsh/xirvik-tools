@@ -15,16 +15,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   subclasses it.
 - `LoginError` exception, raised when the dashboard login fails.
 - Credential lookup in the system keyring (service `xirvik:<hostname>`) before `~/.netrc`.
-- Session cookie cache in the platformdirs user cache directory (mode `0600`). A cached cookie is
-  reused until it expires.
+- Session cookie cache in the platformdirs user cache directory (mode `0600`). Only a cookie with an
+  expiry is cached and is reused until it expires.
 
 ### Changed
 
 - The client now logs in through the Xirvik dashboard (`POST /dashboard/api/auth/login`) and sends
   the `__Host-XirvikSession` cookie on later requests. Basic authentication is only sent on the
   login request.
-- When the server rejects a cached session cookie (HTTP 401, HTTP 403, or a redirect to the login
-  page), the client logs in once more and retries the request.
+- When a request fails (an HTTP error status or a redirect to a login page), the client logs in
+  again and retries the request once.
+- `ruTorrentClient.list_torrents` logs in again and retries once when ruTorrent returns an empty
+  torrent list with HTTP 200, because ruTorrent replies this way when the session is not
+  authenticated.
+- `XirvikClient.login` raises `LoginError` when the login response provides no session cookie or
+  token.
 - `add-torrents`, `list-ftp-users`, `add-ftp-user`, `delete-ftp-user`, `authorize-ip`, and
   `fix-rtorrent` now authenticate through the client.
 - `add-torrents` uses the platformdirs user cache directory instead of `~/.cache/xirvik` and exits
