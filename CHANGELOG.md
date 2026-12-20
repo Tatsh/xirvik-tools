@@ -9,6 +9,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [unreleased]
 
+### Added
+
+- `XirvikClient` base class for authenticated requests to a Xirvik host. `ruTorrentClient` now
+  subclasses it.
+- `LoginError` exception, raised when the dashboard login fails.
+- Credential lookup in the system keyring (service `xirvik:<hostname>`) before `~/.netrc`.
+- Session cookie cache in the platformdirs user cache directory (mode `0600`). A cached cookie is
+  reused until it expires.
+
+### Changed
+
+- The client now logs in through the Xirvik dashboard (`POST /dashboard/api/auth/login`) and sends
+  the `__Host-XirvikSession` cookie on later requests. Basic authentication is only sent on the
+  login request.
+- When the server rejects a cached session cookie (HTTP 401, HTTP 403, or a redirect to the login
+  page), the client logs in once more and retries the request.
+- `add-torrents`, `list-ftp-users`, `add-ftp-user`, `delete-ftp-user`, `authorize-ip`, and
+  `fix-rtorrent` now authenticate through the client.
+- `add-torrents` uses the platformdirs user cache directory instead of `~/.cache/xirvik` and exits
+  early when no `.torrent` files are found.
+- XML-RPC torrent deletion (`ruTorrentClient.delete`) sends the session cookie instead of
+  embedding credentials in the URL.
+
 ### Removed
 
 - Support for Python 3.10. Python 3.11 or later is now required.

@@ -25,9 +25,9 @@ from tabulate import tabulate, tabulate_formats
 from unidecode import unidecode
 import anyio
 import click
-import niquests
+import platformdirs
 
-from xirvik.client import ruTorrentClient
+from xirvik.client import XirvikClient, ruTorrentClient
 
 from .utils import command_with_config_file, complete_hosts, complete_ports
 
@@ -102,39 +102,38 @@ def start_torrents(
                               'propagate': False
                           } if handlers_tuple else {}
                       })
-        cache_dir = await (await anyio.Path('~/.cache/xirvik').expanduser()).resolve()
+        if not (torrents := [
+                item for d in directories
+                for item in d.iterdir() if item.name.lower().endswith('.torrent')
+        ]):
+            log.debug('No torrent files found.')
+            return
+        cache_dir = anyio.Path(platformdirs.user_cache_path('xirvik'))
         await cache_dir.mkdir(parents=True, exist_ok=True)
-        post_url = f'https://{host:s}:{port:d}/rtorrent/php/addtorrent.php?'
         form_data: dict[str, str] = {}
         if start_stopped:
             form_data['torrents_start_stopped'] = 'on'
-        for d in (Path(x) for x in directories):
-            for item in d.iterdir():
-                if not item.name.lower().endswith('.torrent'):
-                    continue
-                prefix = f'{item.name:s}-'
+        client = ruTorrentClient(f'{host}:{port}')
+        client.session.verify = not no_verify
+        async with client:
+            for item in torrents:
                 item_bytes = await anyio.Path(item).read_bytes()
-                with NamedTemporaryFile(prefix=prefix,
+                with NamedTemporaryFile(prefix=f'{item.name}-',
                                         suffix='.torrent',
                                         dir=cache_dir,
                                         delete=False) as w:
                     w.write(item_bytes)
-                    old = item
-                torrent_content = await anyio.Path(w.name).read_bytes()
                 filename = unidecode(w.name)
-                log.info('Uploading torrent %s (actual name: "%s").',
-                         Path(item).name,
-                         Path(filename).name)
-                resp = await niquests.apost(post_url,
-                                            data=form_data,
-                                            files={'torrent_file': (filename, torrent_content)},
-                                            verify=not no_verify,
-                                            timeout=30)
+                log.debug('Uploading torrent %s as `%s`.', item.name, Path(filename).name)
+                resp = await client.session.post(client.add_torrent_uri,
+                                                 data=form_data,
+                                                 files={'torrent_file': (filename, item_bytes)},
+                                                 timeout=30)
                 if not resp.ok:
-                    log.error('Error uploading %s.', old)
+                    log.error('Error uploading %s.', item)
                     continue
-                log.debug('Deleting %s.', old)
-                await anyio.Path(old).unlink()
+                log.debug('Deleting %s.', item)
+                await anyio.Path(item).unlink()
 
     asyncio.run(_main())
 
@@ -166,8 +165,9 @@ def list_ftp_users(
                           },
                           'xirvik': {}
                       })
-        r = await niquests.aget(f'https://{host}:{port:d}/userpanel/index.php/ftp_users',
-                                timeout=30)
+        async with XirvikClient(f'{host}:{port}') as client:
+            r = await client.session.get(f'{client.http_prefix}/userpanel/index.php/ftp_users',
+                                         timeout=30)
         try:
             r.raise_for_status()
         except HTTPError as e:
@@ -215,17 +215,18 @@ def add_ftp_user(
                           },
                           'xirvik': {}
                       })
-        uri = (f'https://{host}:{port:d}/userpanel/index.php/'
-               'ftp_users/add_user')
         root_dir = root_directory if root_directory.startswith('/') else f'/{root_directory}'
-        r = await niquests.apost(uri,
-                                 data={
-                                     'username': username,
-                                     'password_1': password,
-                                     'root_folder': root_dir,
-                                     'read_only': 'no'
-                                 },
-                                 timeout=30)
+        async with XirvikClient(f'{host}:{port}') as client:
+            r = await client.session.post(
+                f'{client.http_prefix}/userpanel/index.php/'
+                'ftp_users/add_user',
+                data={
+                    'username': username,
+                    'password_1': password,
+                    'root_folder': root_dir,
+                    'read_only': 'no'
+                },
+                timeout=30)
         try:
             r.raise_for_status()
         except HTTPError as e:
@@ -264,9 +265,9 @@ def delete_ftp_user(
                           'xirvik': {}
                       })
         user = b64encode(username.encode()).decode()
-        uri = (f'https://{host}:{port:d}/userpanel/index.php/ftp_users/'
-               f'delete/{user}')
-        r = await niquests.aget(uri, timeout=30)
+        async with XirvikClient(f'{host}:{port}') as client:
+            r = await client.session.get(
+                f'{client.http_prefix}/userpanel/index.php/ftp_users/delete/{user}', timeout=30)
         try:
             r.raise_for_status()
         except HTTPError as e:
@@ -302,9 +303,10 @@ def authorize_ip(
                           },
                           'xirvik': {}
                       })
-        uri = (f'https://{host}:{port:d}/userpanel/index.php/virtual_machine/'
-               'authorize_ip')
-        r = await niquests.aget(uri, timeout=30)
+        async with XirvikClient(f'{host}:{port}') as client:
+            r = await client.session.get(
+                f'{client.http_prefix}/userpanel/index.php/virtual_machine/authorize_ip',
+                timeout=30)
         try:
             r.raise_for_status()
         except HTTPError as e:
@@ -341,9 +343,9 @@ def fix_rtorrent(
                           'xirvik': {}
                       })
         log.info('No guarantees this will work!')
-        uri = (f'https://{host}:{port:d}/userpanel/index.php/services/'
-               'restart/rtorrent')
-        r = await niquests.aget(uri, timeout=30)
+        async with XirvikClient(f'{host}:{port}') as client:
+            r = await client.session.get(
+                f'{client.http_prefix}/userpanel/index.php/services/restart/rtorrent', timeout=30)
         try:
             r.raise_for_status()
         except HTTPError as e:

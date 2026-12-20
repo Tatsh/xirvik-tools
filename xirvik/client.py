@@ -3,31 +3,69 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from functools import cached_property
+from http import HTTPStatus
 from netrc import netrc
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ForwardRef, Self, cast
-from urllib.parse import quote
+from typing import TYPE_CHECKING, Any, ForwardRef, Literal, Self, cast, overload
+from urllib.parse import quote, urlsplit
 import inspect
+import json
 import logging
+import time
 import xmlrpc.client as xmlrpc
 
 from anyio.to_thread import run_sync
-from niquests import AsyncSession
+from keyring.errors import KeyringError
+from niquests import AsyncResponse, AsyncSession, PreparedRequest
 from niquests.adapters import AsyncHTTPAdapter
+from typing_extensions import override
 from urllib3.util import Retry
 import anyio
+import keyring
 import niquests
+import platformdirs
 
-from .typing import FileDownloadStrategy, FilePriority, TorrentInfo, TorrentTrackedFile
+from .typing import (
+    FileDownloadStrategy,
+    FilePriority,
+    SavedCookie,
+    TorrentInfo,
+    TorrentTrackedFile,
+)
 from .utils import parse_header
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
     from types import TracebackType
 
-__all__ = ('UnexpectedruTorrentError', 'ruTorrentClient')
+    from niquests.structures import CaseInsensitiveDict
+
+__all__ = ('LoginError', 'UnexpectedruTorrentError', 'XirvikClient', 'ruTorrentClient')
 
 log = logging.getLogger(__name__)
+
+KEYRING_SERVICE_PREFIX = 'xirvik:'
+"""
+Prefix of the keyring service name. The host name without the port follows it.
+
+:meta hide-value:
+"""
+LOGIN_PATH = '/dashboard/api/auth/login'
+"""
+Path of the dashboard login endpoint.
+
+:meta hide-value:
+"""
+SESSION_COOKIE_NAME = '__Host-XirvikSession'
+"""
+Name of the session cookie set by the dashboard login endpoint.
+
+:meta hide-value:
+"""
+
+
+class LoginError(Exception):
+    """Raised when logging in to the dashboard fails."""
 
 
 class UnexpectedruTorrentError(Exception):
@@ -41,13 +79,76 @@ class ListTorrentsError(Exception):
 FIRST_YEAR_XIRVIK = 2009
 
 
-class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
+def _keyring_credentials(hostname: str, name: str | None) -> tuple[str, str] | None:
+    try:
+        credential = keyring.get_credential(f'{KEYRING_SERVICE_PREFIX}{hostname}', name)
+    except KeyringError:
+        log.debug('Keyring lookup failed.', exc_info=True)
+        return None
+    if credential is None or not credential.username or not credential.password:
+        return None
+    return credential.username, credential.password
+
+
+def _netrc_credentials(netrc_path: str | Path, hostname: str,
+                       name: str | None) -> tuple[str, str] | None:
+    try:
+        netrc_data = netrc(netrc_path).authenticators(hostname)
+    except FileNotFoundError:
+        return None
+    match netrc_data:
+        case (login, _, str() as password) if not name or login == name:
+            return login, password
+        case _:
+            return None
+
+
+def _is_login_rejection(status_code: int | None, location: object) -> bool:
+    if status_code in {HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN}:
+        return True
+    return (status_code is not None
+            and HTTPStatus.MULTIPLE_CHOICES <= status_code < HTTPStatus.BAD_REQUEST
+            and urlsplit(str(location or '')).path == LOGIN_PATH)
+
+
+class _LoginRefreshingSession(AsyncSession):
+    def __init__(self, refresh_rejected_login: Callable[[], Awaitable[bool]]) -> None:
+        super().__init__()
+        self._refresh_rejected_login = refresh_rejected_login
+
+    # AsyncSession makes the synchronous Session.send asynchronous. Mypy cannot express the
+    # change as a compatible override.
+    @overload  # type: ignore[override]
+    async def send(self, request: PreparedRequest, *, stream: Literal[True],
+                   **kwargs: Any) -> AsyncResponse:
+        ...
+
+    @overload
+    async def send(self, request: PreparedRequest, **kwargs: Any) -> niquests.Response:
+        ...
+
+    @override
+    async def send(self, request: PreparedRequest,
+                   **kwargs: Any) -> niquests.Response | AsyncResponse:
+        response = cast('niquests.Response | AsyncResponse', await super().send(request, **kwargs))
+        # Each redirect hop is sent through here again with redirects disabled. Only the outermost
+        # call sees the whole chain.
+        if (not kwargs.get('allow_redirects', True) or not any(
+                _is_login_rejection(r.status_code,
+                                    r.headers.get('Location') if r.headers else None)
+                for r in (*response.history, response))
+                or not await self._refresh_rejected_login()):
+            return response
+        retry = request.copy()
+        # A prepared request always has headers. Otherwise prepare_cookies() fails.
+        cast('CaseInsensitiveDict[str | bytes, str | bytes]', retry.headers).pop('Cookie', None)
+        retry.prepare_cookies(self.cookies)
+        return cast('niquests.Response | AsyncResponse', await super().send(retry, **kwargs))
+
+
+class XirvikClient:
     """
-    ruTorrent client class.
-
-    `Reference on RPC returned fields.`_
-
-    .. _Reference on RPC returned fields.: https://goo.gl/DvmW4c
+    Client for a Xirvik host. Logs in to the dashboard and stores the authenticated session.
 
     Parameters
     ----------
@@ -57,16 +158,20 @@ class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
     name : str | None
         Username.
 
-        If no name and no password are passed, ``~/.netrc`` will be searched with the host provided.
-        The path can be overridden with the ``netrc_path`` argument.
-
     password : str | None
         Password.
+
+        If no password is passed, the system keyring is searched for the service
+        ``xirvik:<host name>`` (for example, ``keyring set xirvik:example.xirvik.com user``),
+        restricted to ``name`` if it is passed. If the keyring has no entry or cannot be used,
+        ``~/.netrc`` is searched with the host name. The path can be overridden with the
+        ``netrc_path`` argument. A netrc entry is only used if its login matches ``name``, when
+        ``name`` is passed.
 
     max_retries : int
         Number of tries to retry any request.
 
-    netrc_path : str | None
+    netrc_path : str | Path | None
         netrc file path.
 
     backoff_factor : int
@@ -75,7 +180,7 @@ class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
     Raises
     ------
     ValueError
-        If no netrc entry is found for the host, or if username or password is not provided.
+        If no credentials are found for the host, or if username or password is not provided.
     """
     def __init__(self,
                  host: str,
@@ -84,14 +189,14 @@ class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
                  max_retries: int = 10,
                  netrc_path: str | Path | None = None,
                  backoff_factor: int = 1) -> None:
+        hostname = host.split(':', maxsplit=1)[0]
+        if password is None and (credentials :=
+                                 (_keyring_credentials(hostname, name) or _netrc_credentials(
+                                     netrc_path or Path('~/.netrc').expanduser(), hostname, name))):
+            name, password = credentials
         if not name and not password:
-            if not netrc_path:
-                netrc_path = Path('~/.netrc').expanduser()
-            netrc_data = netrc(netrc_path).authenticators(host.split(':', maxsplit=1)[0])
-            if netrc_data is None:
-                msg = f'No netrc entry found for {host}'
-                raise ValueError(msg)
-            name, _, password = netrc_data
+            msg = f'No keyring or netrc entry found for {host}'
+            raise ValueError(msg)
         if name is None:
             msg = 'Username is required'
             raise ValueError(msg)
@@ -109,25 +214,110 @@ class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
                       redirect=False,
                       backoff_factor=backoff_factor)
         self._http_adapter = AsyncHTTPAdapter(max_retries=cast('Any', retry))
-        self._session = AsyncSession()
+        self._session = _LoginRefreshingSession(self._refresh_rejected_login)
         self._session.mount('http://', self._http_adapter)
         self._session.mount('https://', self._http_adapter)
-        self._xmlrpc_proxy = xmlrpc.ServerProxy(f'https://{self.name}:{self.password}@{self.host}'
-                                                '/rtorrent/plugins/multirpc/action.php')
+        self._using_cached_cookie = False
 
     async def aclose(self) -> None:
         """Close the underlying HTTP session and release resources."""
         await self._session.close()
 
+    async def login(self) -> None:
+        """
+        Log in to the dashboard. The session cookie is stored for subsequent requests.
+
+        If a session cookie that has not expired is cached in :py:attr:`cookie_cache_path`, it
+        is used instead and no login request is made. After a successful login, the session
+        cookie is written to the cache with mode ``0600``. If the server later rejects a cached
+        cookie (HTTP 401, HTTP 403, or a redirect to the login page), the client logs in again
+        and repeats the request once.
+
+        The method is called automatically when the client is used as an async context manager.
+
+        Raises
+        ------
+        LoginError
+            If the response is not JSON or does not report success.
+        """
+        if await self._load_cached_cookie():
+            log.debug('Using cached session cookie from `%s`.', self.cookie_cache_path)
+            self._using_cached_cookie = True
+            return
+        r = await self._session.post(self.login_uri, auth=self.auth)
+        r.raise_for_status()
+        msg = f'Login failed for user `{self.name}`.'
+        try:
+            data = r.json()
+        except niquests.exceptions.JSONDecodeError as e:
+            raise LoginError(msg) from e
+        if not isinstance(data, dict) or not data.get('ok'):
+            raise LoginError(msg)
+        if (SESSION_COOKIE_NAME not in self._session.cookies.get_dict()
+                and (token := data.get('token'))):
+            log.debug('Login response did not set a session cookie. Using the token from the body.')
+            cast('Any', self._session.cookies).set(SESSION_COOKIE_NAME,
+                                                   str(token),
+                                                   domain=self.hostname,
+                                                   path='/',
+                                                   secure=True)
+        await self._save_cookie()
+
+    async def _refresh_rejected_login(self) -> bool:
+        if not self._using_cached_cookie:
+            return False
+        log.debug('Cached session cookie was rejected. Logging in again.')
+        self._using_cached_cookie = False
+        await anyio.Path(self.cookie_cache_path).unlink(missing_ok=True)
+        self._session.cookies.clear()
+        await self.login()
+        return True
+
+    async def _load_cached_cookie(self) -> bool:
+        try:
+            saved: SavedCookie = json.loads(await anyio.Path(
+                self.cookie_cache_path).read_text(encoding='utf-8'))
+            if saved['expires'] is not None and saved['expires'] <= time.time():
+                return False
+            cast('Any', self._session.cookies).set(saved['name'],
+                                                   saved['value'],
+                                                   domain=saved['domain'],
+                                                   expires=saved['expires'],
+                                                   path=saved['path'],
+                                                   secure=saved['secure'])
+        except (FileNotFoundError, KeyError, TypeError, json.JSONDecodeError):
+            return False
+        return True
+
+    async def _save_cookie(self) -> None:
+        cookie = next((c for c in self._session.cookies if c.name == SESSION_COOKIE_NAME), None)
+        if cookie is None or not cookie.value:
+            log.debug('No session cookie to cache.')
+            return
+        path = anyio.Path(self.cookie_cache_path)
+        await path.parent.mkdir(parents=True, exist_ok=True)
+        await path.touch(mode=0o600, exist_ok=True)
+        await path.chmod(0o600)
+        await path.write_text(json.dumps(SavedCookie(domain=cookie.domain,
+                                                     expires=cookie.expires,
+                                                     name=cookie.name,
+                                                     path=cookie.path,
+                                                     secure=cookie.secure,
+                                                     value=cookie.value),
+                                         indent=2,
+                                         sort_keys=True),
+                              encoding='utf-8')
+
     async def __aenter__(self) -> Self:
         """
-        Enter the async context manager.
+        Enter the async context manager and log in.
 
         Returns
         -------
         Self
             The client instance.
         """
+        await self.login()
         return self
 
     async def __aexit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None,
@@ -135,11 +325,45 @@ class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
         """Exit the async context manager and close the session."""
         await self.aclose()
 
+    @property
+    def session(self) -> AsyncSession:
+        """HTTP session that includes the login session cookie after :py:meth:`login`."""
+        return self._session
+
     @cached_property
     def http_prefix(self) -> str:
         """HTTP URI for the host."""
         return f'https://{self.host:s}'
 
+    @cached_property
+    def cookie_cache_path(self) -> Path:
+        """Path of the file the session cookie is cached in."""
+        return platformdirs.user_cache_path('xirvik') / f'session-{self.hostname}-{self.name}.json'
+
+    @cached_property
+    def hostname(self) -> str:
+        """Host name without the port."""
+        return self.host.split(':', maxsplit=1)[0]
+
+    @cached_property
+    def login_uri(self) -> str:
+        """HTTP URI of the dashboard login endpoint."""
+        return f'{self.http_prefix}{LOGIN_PATH}'
+
+    @cached_property
+    def auth(self) -> tuple[str, str]:
+        """Basic authentication credentials used to log in."""
+        return (self.name, self.password)
+
+
+class ruTorrentClient(XirvikClient):  # ruff:ignore[non-camel-case-class-name]
+    """
+    ruTorrent client class.
+
+    `Reference on RPC returned fields.`_
+
+    .. _Reference on RPC returned fields.: https://goo.gl/DvmW4c
+    """
     @cached_property
     def multirpc_action_uri(self) -> str:
         """HTTP ``multirpc/action.php`` URI for the host."""
@@ -154,11 +378,6 @@ class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
     def add_torrent_uri(self) -> str:
         """HTTP URI to POST torrents to."""
         return f'{self.http_prefix}/rtorrent/php/addtorrent.php?'
-
-    @cached_property
-    def auth(self) -> tuple[str, str]:
-        """Basic authentication credentials."""
-        return (self.name, self.password)
 
     async def add_torrent(self, filepath: str, *, start_now: bool = True) -> None:
         """
@@ -175,7 +394,6 @@ class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
         content = await filepath_obj.read_bytes()
         (await self._session.post(self.add_torrent_uri,
                                   data={'torrents_start_stopped': 'on'} if not start_now else {},
-                                  auth=self.auth,
                                   files={'torrent_file': (str(
                                       filepath_obj.name), content)})).raise_for_status()
 
@@ -197,8 +415,7 @@ class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
                                      data={
                                          'mode': 'list',
                                          'cmd': 'd.custom=seedingtime'
-                                     },
-                                     auth=self.auth)
+                                     })
         r.raise_for_status()
         possible_dict = cast('dict[str, list[Any]]', r.json()['t'])
         if not hasattr(possible_dict, 'items'):
@@ -249,7 +466,7 @@ class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
         """
         source_torrent_uri = (f'{self.http_prefix}/rtorrent/plugins/source/'
                               f'action.php?hash={hash_}')
-        r = await self._session.get(source_torrent_uri, auth=self.auth, stream=True)
+        r = await self._session.get(source_torrent_uri, stream=True)
         r.raise_for_status()
         fn = parse_header(str(r.headers['content-disposition']))[1]['filename']
         return r, fn
@@ -283,8 +500,7 @@ class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
                                          'move_addpath': '1',
                                          'move_datafiles': '1',
                                          'move_fastresume': '1' if fast_resume else '0'
-                                     },
-                                     auth=self.auth)
+                                     })
         r.raise_for_status()
         json = r.json()
         if json.get('errors'):
@@ -333,7 +549,7 @@ class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
         data += f'&v={label}'.encode() * len(hashes)
         data += b'&s=label' * len(hashes)
         log.debug('set_labels() with data: %s', data.decode())
-        r = await self._session.post(self.multirpc_action_uri, data=data, auth=self.auth)
+        r = await self._session.post(self.multirpc_action_uri, data=data)
         r.raise_for_status()
         json = r.json()
         # This may not be an error, but sometimes just `[]` is returned.
@@ -408,8 +624,7 @@ class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
             self.multirpc_action_uri,
             data=(f'mode=fls&hash={hash_}' + '&' +
                   '&'.join(f'cmd={x}'
-                           for x in (quote('f.prioritize_first='), quote('f.prioritize_last=')))),
-            auth=self.auth)
+                           for x in (quote('f.prioritize_first='), quote('f.prioritize_last=')))))
         r.raise_for_status()
         for x in r.json():
             # Fix the numeric values which come as strings.
@@ -449,11 +664,26 @@ class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
         ----------
         hash\_ : str
             Hash of the torrent.
+
+        Raises
+        ------
+        xmlrpc.client.ProtocolError
+            If the request fails at the HTTP level. A rejected cached session cookie is refreshed
+            and the request repeated once before the error is raised.
         """
-        await run_sync(self._delete_sync, hash_)
+        try:
+            await run_sync(self._delete_sync, hash_)
+        except xmlrpc.ProtocolError as e:
+            if (not _is_login_rejection(e.errcode, e.headers.get('Location'))
+                    or not await self._refresh_rejected_login()):
+                raise
+            await run_sync(self._delete_sync, hash_)
 
     def _delete_sync(self, hash_: str) -> None:
-        mc = xmlrpc.MultiCall(self._xmlrpc_proxy)
+        token = self._session.cookies.get_dict().get(SESSION_COOKIE_NAME)
+        mc = xmlrpc.MultiCall(
+            xmlrpc.ServerProxy(self.multirpc_action_uri,
+                               headers=(('Cookie', f'{SESSION_COOKIE_NAME}={token}'),)))
         getattr(mc, 'd.custom5.set')(hash_, '1')
         getattr(mc, 'd.delete_tied')(hash_)
         getattr(mc, 'd.erase')(hash_)
@@ -475,12 +705,10 @@ class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
         hash\_ : str
             Hash of the torrent.
         """
-        (await self._session.post(self.multirpc_action_uri,
-                                  data={
-                                      'mode': 'remove',
-                                      'hash': hash_
-                                  },
-                                  auth=self.auth)).raise_for_status()
+        (await self._session.post(self.multirpc_action_uri, data={
+            'mode': 'remove',
+            'hash': hash_
+        })).raise_for_status()
 
     async def stop(self, hash_: str) -> None:
         r"""
@@ -493,12 +721,10 @@ class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
         hash\_ : str
             Hash of the torrent.
         """
-        (await self._session.post(self.multirpc_action_uri,
-                                  data={
-                                      'mode': 'stop',
-                                      'hash': hash_
-                                  },
-                                  auth=self.auth)).raise_for_status()
+        (await self._session.post(self.multirpc_action_uri, data={
+            'mode': 'stop',
+            'hash': hash_
+        })).raise_for_status()
 
     async def add_torrent_url(self, url: str) -> None:
         """
@@ -510,8 +736,7 @@ class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
             URI to the torrent file. Must be available either under the current credentials or
             public.
         """
-        (await self._session.post(self.add_torrent_uri, data={'url': url},
-                                  auth=self.auth)).raise_for_status()
+        (await self._session.post(self.add_torrent_uri, data={'url': url})).raise_for_status()
 
     async def edit_torrents(self,
                             hashes: Iterable[str],
@@ -551,7 +776,6 @@ class ruTorrentClient:  # ruff:ignore[non-camel-case-class-name]
                                          } if trackers else {})).items(),
                                          *(('hash', h) for h in hashes or []),
                                          *(('tracker', t) for t in trackers or [])
-                                     ],
-                                     auth=self.auth)
+                                     ])
         r.raise_for_status()
         return r

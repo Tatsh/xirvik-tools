@@ -2,13 +2,30 @@
 from __future__ import annotations
 
 from enum import IntEnum
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, TypedDict
 
 if TYPE_CHECKING:
     from datetime import datetime
 
-__all__ = ('FileDownloadStrategy', 'FilePriority', 'HashingState', 'State', 'TorrentInfo',
-           'TorrentTrackedFile')
+__all__ = ('FileDownloadStrategy', 'FilePriority', 'HashingState', 'SavedCookie', 'State',
+           'TorrentInfo', 'TorrentTrackedFile')
+
+
+class SavedCookie(TypedDict):
+    """Session cookie as stored in the cookie cache file."""
+
+    domain: str
+    """Domain the cookie applies to."""
+    expires: int | None
+    """Expiry time as a Unix timestamp, or ``None`` for a session-only cookie."""
+    name: str
+    """Cookie name."""
+    path: str
+    """Path the cookie applies to."""
+    secure: bool
+    """Whether the cookie is only sent over HTTPS."""
+    value: str
+    """Cookie value."""
 
 
 class HashingState(IntEnum):

@@ -6,20 +6,34 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qsl
+import json
+import time
 import xmlrpc.client
 
+from keyring.errors import KeyringError
 from niquests.exceptions import HTTPError
 from niquests_mock import MockRouter, build_response
+import anyio
 import pytest
 
 from tests.conftest import alist
-from xirvik.client import ListTorrentsError, UnexpectedruTorrentError, log, ruTorrentClient
+from xirvik.client import (
+    ListTorrentsError,
+    LoginError,
+    UnexpectedruTorrentError,
+    log,
+    ruTorrentClient,
+)
 from xirvik.typing import FileDownloadStrategy, FilePriority
 from xirvik.utils import parse_header
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from niquests.models import PreparedRequest, Response
     from pytest_mock.plugin import MockerFixture
+
+    from tests.conftest import MemoryKeyring
 
 
 def test_netrc() -> None:
@@ -48,7 +62,8 @@ def test_netrc_no_entry() -> None:
     with NamedTemporaryFile('w', encoding='utf-8') as f:
         f.write('machine other-host.com login a password b\n')
         f.flush()
-        with pytest.raises(ValueError, match=r'No netrc entry found for hostname-test\.com'):
+        with pytest.raises(ValueError,
+                           match=r'No keyring or netrc entry found for hostname-test\.com'):
             ruTorrentClient('hostname-test.com', netrc_path=f.name)
 
 
@@ -57,14 +72,318 @@ def test_name_required() -> None:
         ruTorrentClient('hostname-test.com', password='bbbb')
 
 
-def test_password_required() -> None:
+def test_password_required(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match='Password is required'):
-        ruTorrentClient('hostname-test.com', name='a')
+        ruTorrentClient('hostname-test.com', name='a', netrc_path=tmp_path / 'missing')
 
 
-async def test_async_context_manager() -> None:
+def test_keyring_credentials_preferred_over_netrc(memory_keyring: MemoryKeyring,
+                                                  tmp_path: Path) -> None:
+    memory_keyring.set_password('xirvik:hostname-test.com', 'k_user', 'k_pass')
+    netrc = tmp_path / '.netrc'
+    netrc.write_text('machine hostname-test.com login n_user password n_pass\n')
+    client = ruTorrentClient('hostname-test.com:443', netrc_path=netrc)
+    assert client.auth == ('k_user', 'k_pass')
+
+
+def test_keyring_password_for_given_name(memory_keyring: MemoryKeyring, tmp_path: Path) -> None:
+    memory_keyring.set_password('xirvik:hostname-test.com', 'other', 'other_pass')
+    memory_keyring.set_password('xirvik:hostname-test.com', 'k_user', 'k_pass')
+    client = ruTorrentClient('hostname-test.com', 'k_user', netrc_path=tmp_path / 'missing')
+    assert client.auth == ('k_user', 'k_pass')
+
+
+def test_keyring_error_falls_back_to_netrc(mocker: MockerFixture, tmp_path: Path) -> None:
+    mocker.patch('keyring.get_credential', side_effect=KeyringError)
+    netrc = tmp_path / '.netrc'
+    netrc.write_text('machine hostname-test.com login n_user password n_pass\n')
+    client = ruTorrentClient('hostname-test.com', netrc_path=netrc)
+    assert client.auth == ('n_user', 'n_pass')
+
+
+@pytest.mark.parametrize(('name', 'expected'), [('n_user', ('n_user', 'n_pass')),
+                                                ('someone_else', None)])
+def test_netrc_login_must_match_name(tmp_path: Path, name: str,
+                                     expected: tuple[str, str] | None) -> None:
+    netrc = tmp_path / '.netrc'
+    netrc.write_text('machine hostname-test.com login n_user password n_pass\n')
+    if expected is None:
+        with pytest.raises(ValueError, match='Password is required'):
+            ruTorrentClient('hostname-test.com', name, netrc_path=netrc)
+    else:
+        assert ruTorrentClient('hostname-test.com', name, netrc_path=netrc).auth == expected
+
+
+def test_no_credentials_and_no_netrc_file(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=r'No keyring or netrc entry found for hostname-test\.com'):
+        ruTorrentClient('hostname-test.com', netrc_path=tmp_path / 'missing')
+
+
+async def test_async_context_manager(niquests_mock: MockRouter) -> None:
+    niquests_mock.post('https://hostname-test.com/dashboard/api/auth/login').respond(json={
+        'ok': True,
+        'token': 'tok',
+        'user': 'a'
+    })
     async with ruTorrentClient('hostname-test.com', 'a', 'b') as client:
         assert client.host == 'hostname-test.com'
+
+
+async def test_login_uses_basic_auth_only_for_login(niquests_mock: MockRouter) -> None:
+    client = ruTorrentClient('hostname-test.com', 'a', 'b')
+    login_route = niquests_mock.post(client.login_uri).respond(json={
+        'ok': True,
+        'token': 'tok',
+        'user': 'a'
+    })
+    stop_route = niquests_mock.post(client.multirpc_action_uri).respond(json=[])
+    await client.login()
+    await client.stop('some hash')
+    login_headers = login_route.calls[0].request.headers
+    stop_headers = stop_route.calls[0].request.headers
+    assert login_headers is not None
+    assert stop_headers is not None
+    assert str(login_headers['Authorization']).startswith('Basic ')
+    assert 'Authorization' not in stop_headers
+
+
+async def test_login_not_ok(niquests_mock: MockRouter) -> None:
+    client = ruTorrentClient('hostname-test.com', 'a', 'b')
+    niquests_mock.post(client.login_uri).respond(json={'ok': False, 'token': '', 'user': 'a'})
+    with pytest.raises(LoginError):
+        await client.login()
+
+
+def _cookie_setting_login(client: ruTorrentClient, value: str,
+                          expires: int | None) -> Callable[[PreparedRequest], Response]:
+    def login(request: PreparedRequest) -> Response:
+        cast('Any', client.session.cookies).set('__Host-XirvikSession',
+                                                value,
+                                                domain='hostname-test.com',
+                                                expires=expires,
+                                                path='/',
+                                                secure=True)
+        return build_response(request, json={'ok': True, 'token': value, 'user': 'a'})
+
+    return login
+
+
+async def _write_cached_cookie(cache_dir: Path, expires: int | None) -> None:
+    await anyio.Path(cache_dir).mkdir(parents=True)
+    await anyio.Path(cache_dir / 'session-hostname-test.com-a.json').write_text(
+        json.dumps({
+            'domain': 'hostname-test.com',
+            'expires': expires,
+            'name': '__Host-XirvikSession',
+            'path': '/',
+            'secure': True,
+            'value': 'cached'
+        }))
+
+
+async def test_login_without_set_cookie_uses_token(niquests_mock: MockRouter,
+                                                   cache_dir: Path) -> None:
+    client = ruTorrentClient('hostname-test.com', 'a', 'b')
+    niquests_mock.post(client.login_uri).respond(json={'ok': True, 'token': 'tok', 'user': 'a'})
+    stop_route = niquests_mock.post(client.multirpc_action_uri).respond(json=[])
+    await client.login()
+    await client.stop('some hash')
+    stop_headers = stop_route.calls[0].request.headers
+    assert stop_headers is not None
+    assert stop_headers.get('Cookie') == '__Host-XirvikSession=tok'
+    saved = json.loads(await anyio.Path(cache_dir / 'session-hostname-test.com-a.json').read_text())
+    assert saved['value'] == 'tok'
+    assert saved['expires'] is None
+
+
+async def test_login_without_cookie_or_token_writes_no_cache(niquests_mock: MockRouter,
+                                                             cache_dir: Path) -> None:
+    client = ruTorrentClient('hostname-test.com', 'a', 'b')
+    niquests_mock.post(client.login_uri).respond(json={'ok': True, 'user': 'a'})
+    await client.login()
+    assert not await anyio.Path(cache_dir).exists()
+
+
+@pytest.mark.parametrize('response_kwargs', [{
+    'text': '<html>Log in</html>'
+}, {
+    'json': ['ok']
+}, {
+    'content': b''
+}])
+async def test_login_unexpected_response(niquests_mock: MockRouter,
+                                         response_kwargs: dict[str, Any]) -> None:
+    client = ruTorrentClient('hostname-test.com', 'a', 'b')
+    niquests_mock.post(client.login_uri).respond(**response_kwargs)
+    with pytest.raises(LoginError):
+        await client.login()
+
+
+@pytest.mark.parametrize('expires', [int(time.time()) + 3600, None])
+async def test_login_saves_cookie(niquests_mock: MockRouter, cache_dir: Path,
+                                  expires: int | None) -> None:
+    client = ruTorrentClient('hostname-test.com', 'a', 'b')
+    niquests_mock.post(
+        client.login_uri).mock(side_effect=_cookie_setting_login(client, 'tok', expires))
+    await anyio.Path(cache_dir).mkdir(parents=True)
+    path = anyio.Path(cache_dir / 'session-hostname-test.com-a.json')
+    await path.write_text('{}')
+    await path.chmod(0o644)
+    await client.login()
+    assert (await path.stat()).st_mode & 0o777 == 0o600
+    assert json.loads(await path.read_text()) == {
+        'domain': 'hostname-test.com',
+        'expires': expires,
+        'name': '__Host-XirvikSession',
+        'path': '/',
+        'secure': True,
+        'value': 'tok'
+    }
+
+
+@pytest.mark.parametrize(('expires', 'login_calls', 'cookie_header'),
+                         [(int(time.time()) + 3600, 0, '__Host-XirvikSession=cached'),
+                          (None, 0, '__Host-XirvikSession=cached'),
+                          (int(time.time()) - 1, 1, '__Host-XirvikSession=tok')])
+async def test_login_cached_cookie(niquests_mock: MockRouter, cache_dir: Path, expires: int | None,
+                                   login_calls: int, cookie_header: str | None) -> None:
+    client = ruTorrentClient('hostname-test.com', 'a', 'b')
+    await _write_cached_cookie(cache_dir, expires)
+    login_route = niquests_mock.post(client.login_uri).respond(json={
+        'ok': True,
+        'token': 'tok',
+        'user': 'a'
+    })
+    stop_route = niquests_mock.post(client.multirpc_action_uri).respond(json=[])
+    await client.login()
+    await client.stop('some hash')
+    assert login_route.call_count == login_calls
+    stop_headers = stop_route.calls[0].request.headers
+    assert stop_headers is not None
+    assert stop_headers.get('Cookie') == cookie_header
+
+
+async def test_login_corrupt_cache(niquests_mock: MockRouter, cache_dir: Path) -> None:
+    client = ruTorrentClient('hostname-test.com', 'a', 'b')
+    await anyio.Path(cache_dir).mkdir(parents=True)
+    await anyio.Path(cache_dir / 'session-hostname-test.com-a.json').write_text('not json')
+    login_route = niquests_mock.post(client.login_uri).respond(json={
+        'ok': True,
+        'token': 'tok',
+        'user': 'a'
+    })
+    await client.login()
+    assert login_route.call_count == 1
+
+
+@pytest.mark.parametrize(('status_code', 'location', 'retried'),
+                         [(401, None, True), (403, None, True),
+                          (302, '/dashboard/api/auth/login', True),
+                          (302, 'https://hostname-test.com/dashboard/api/auth/login', True),
+                          (302, '/userpanel/index.php/login', False)])
+async def test_rejected_cached_cookie(niquests_mock: MockRouter, cache_dir: Path, status_code: int,
+                                      location: str | None, *, retried: bool) -> None:
+    client = ruTorrentClient('hostname-test.com', 'a', 'b')
+    await _write_cached_cookie(cache_dir, None)
+    login_route = niquests_mock.post(
+        client.login_uri).mock(side_effect=_cookie_setting_login(client, 'fresh',
+                                                                 int(time.time()) + 3600))
+
+    def stop(request: PreparedRequest) -> Response:
+        assert request.headers is not None
+        if request.headers.get('Cookie') != '__Host-XirvikSession=cached':
+            return build_response(request, json=[])
+        if location is None:
+            return build_response(request, json=[], status_code=status_code)
+        response = build_response(request, text='<html></html>')
+        response.history = [
+            build_response(request, headers={'Location': location}, status_code=status_code)
+        ]
+        return response
+
+    stop_route = niquests_mock.post(client.multirpc_action_uri).mock(side_effect=stop)
+    await client.login()
+    await client.stop('some hash')
+    assert login_route.call_count == int(retried)
+    assert stop_route.call_count == 1 + int(retried)
+    last_headers = stop_route.calls[-1].request.headers
+    assert last_headers is not None
+    assert last_headers.get('Cookie') == ('__Host-XirvikSession=fresh'
+                                          if retried else '__Host-XirvikSession=cached')
+    saved = json.loads(await anyio.Path(cache_dir / 'session-hostname-test.com-a.json').read_text())
+    assert saved['value'] == ('fresh' if retried else 'cached')
+
+
+async def test_rejected_fresh_cookie_is_not_retried(niquests_mock: MockRouter) -> None:
+    client = ruTorrentClient('hostname-test.com', 'a', 'b')
+    login_route = niquests_mock.post(client.login_uri).respond(json={
+        'ok': True,
+        'token': 'tok',
+        'user': 'a'
+    })
+    stop_route = niquests_mock.post(client.multirpc_action_uri).respond(401)
+    await client.login()
+    with pytest.raises(HTTPError):
+        await client.stop('some hash')
+    assert login_route.call_count == 1
+    assert stop_route.call_count == 1
+
+
+@pytest.mark.parametrize(('cached', 'errcode', 'location', 'retried'),
+                         [(True, 401, None, True), (True, 302, '/dashboard/api/auth/login', True),
+                          (True, 302, '/login.php', False), (True, 500, None, False),
+                          (False, 401, None, False)])
+async def test_delete_protocol_error(mocker: MockerFixture, niquests_mock: MockRouter,
+                                     cache_dir: Path, errcode: int, location: str | None, *,
+                                     cached: bool, retried: bool) -> None:
+    client = ruTorrentClient('hostname-test.com', 'a', 'b')
+    if cached:
+        await _write_cached_cookie(cache_dir, None)
+    login_route = niquests_mock.post(
+        client.login_uri).mock(side_effect=_cookie_setting_login(client, 'fresh', None))
+    mc = mocker.patch('xirvik.client.xmlrpc.MultiCall')
+    mc.return_value.side_effect = [
+        xmlrpc.client.ProtocolError('url', errcode, 'error',
+                                    {'Location': location} if location else {}),
+        mocker.Mock(results=[{}])
+    ]
+    await client.login()
+    login_calls = login_route.call_count
+    if retried:
+        await client.delete('some hash')
+        assert login_route.call_count == login_calls + 1
+        assert mc.return_value.call_count == 2
+    else:
+        with pytest.raises(xmlrpc.client.ProtocolError):
+            await client.delete('some hash')
+        assert login_route.call_count == login_calls
+        assert mc.return_value.call_count == 1
+
+
+async def test_delete_sends_session_cookie(mocker: MockerFixture,
+                                           niquests_mock: MockRouter) -> None:
+    client = ruTorrentClient('hostname-test.com', 'a', 'b')
+    niquests_mock.post(client.login_uri).respond(json={'ok': True, 'token': 'tok', 'user': 'a'})
+    proxy = mocker.patch('xirvik.client.xmlrpc.ServerProxy')
+    mocker.patch('xirvik.client.xmlrpc.MultiCall').return_value.return_value.results = [{}]
+    await client.login()
+    await client.delete('some hash')
+    proxy.assert_called_once_with('https://hostname-test.com/rtorrent/plugins/multirpc/action.php',
+                                  headers=(('Cookie', '__Host-XirvikSession=tok'),))
+
+
+async def test_rejected_cached_cookie_retried_once(niquests_mock: MockRouter,
+                                                   cache_dir: Path) -> None:
+    client = ruTorrentClient('hostname-test.com', 'a', 'b')
+    await _write_cached_cookie(cache_dir, None)
+    login_route = niquests_mock.post(
+        client.login_uri).mock(side_effect=_cookie_setting_login(client, 'fresh', None))
+    stop_route = niquests_mock.post(client.multirpc_action_uri).respond(401)
+    await client.login()
+    with pytest.raises(HTTPError):
+        await client.stop('some hash')
+    assert login_route.call_count == 1
+    assert stop_route.call_count == 2
 
 
 def test_http_prefix() -> None:

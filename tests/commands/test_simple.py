@@ -16,33 +16,37 @@ from xirvik.typing import FileDownloadStrategy, FilePriority, TorrentTrackedFile
 
 if TYPE_CHECKING:
     from click.testing import CliRunner
-    from niquests_mock import MockRouter
+    from niquests_mock import MockRoute, MockRouter
     from pytest_mock.plugin import MockerFixture
 
 
-def test_fix_rtorrent(niquests_mock: MockRouter, runner: CliRunner) -> None:
-    niquests_mock.get('https://some_host.com:443/userpanel/index.php/services/'
+def test_fix_rtorrent(login_route: MockRoute, niquests_mock: MockRouter, runner: CliRunner,
+                      tmp_netrc: Path) -> None:
+    niquests_mock.get('https://machine.com:443/userpanel/index.php/services/'
                       'restart/rtorrent').respond()
-    assert runner.invoke(xirvik, ('rtorrent', 'fix', '-H', 'some_host.com')).exit_code == 0
+    assert runner.invoke(xirvik, ('rtorrent', 'fix', '-H', 'machine.com')).exit_code == 0
+    assert login_route.call_count == 1
 
 
-def test_fix_rtorrent_fail(niquests_mock: MockRouter, runner: CliRunner) -> None:
-    niquests_mock.get('https://some_host.com:443/userpanel/index.php/services/'
+def test_fix_rtorrent_fail(login_route: MockRoute, niquests_mock: MockRouter, runner: CliRunner,
+                           tmp_netrc: Path) -> None:
+    niquests_mock.get('https://machine.com:443/userpanel/index.php/services/'
                       'restart/rtorrent').respond(500)
-    assert runner.invoke(xirvik, ('rtorrent', 'fix', '-H', 'some_host.com')).exit_code == 1
+    assert runner.invoke(xirvik, ('rtorrent', 'fix', '-H', 'machine.com')).exit_code == 1
 
 
-def test_start_torrents_zero_files(runner: CliRunner, tmp_path: Path,
+def test_start_torrents_zero_files(login_route: MockRoute, runner: CliRunner, tmp_path: Path,
                                    monkeypatch: pytest.MonkeyPatch) -> None:
     netrc = tmp_path / '.netrc'
     netrc.write_text('machine machine.com login some_name password pass\n')
     monkeypatch.setenv('HOME', str(tmp_path))
     assert runner.invoke(xirvik,
                          ('rtorrent', 'add', '-H', 'machine.com', str(Path.home()))).exit_code == 0
+    assert login_route.call_count == 0
 
 
-def test_start_torrents_zero_torrent_files(runner: CliRunner, tmp_path: Path,
-                                           monkeypatch: pytest.MonkeyPatch) -> None:
+def test_start_torrents_zero_torrent_files(login_route: MockRoute, runner: CliRunner,
+                                           tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     netrc = tmp_path / '.netrc'
     netrc.write_text('machine machine.com login some_name password pass\n')
     monkeypatch.setenv('HOME', str(tmp_path))
@@ -50,24 +54,27 @@ def test_start_torrents_zero_torrent_files(runner: CliRunner, tmp_path: Path,
     non_torrent.write_bytes(b'\xFF')
     assert runner.invoke(xirvik,
                          ('rtorrent', 'add', '-H', 'machine.com', str(Path.home()))).exit_code == 0
+    assert login_route.call_count == 0
 
 
-def test_start_torrents_normal(runner: CliRunner, niquests_mock: MockRouter, tmp_path: Path,
-                               monkeypatch: pytest.MonkeyPatch) -> None:
+def test_start_torrents_normal(login_route: MockRoute, runner: CliRunner, niquests_mock: MockRouter,
+                               tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     netrc = tmp_path / '.netrc'
     netrc.write_text('machine machine.com login some_name password pass\n')
     monkeypatch.setenv('HOME', str(tmp_path))
     torrent = tmp_path / 'a.torrent'
     torrent.write_bytes(b'\xFF')
     route = niquests_mock.post('https://machine.com:443/rtorrent/php/addtorrent.php?').respond()
-    assert runner.invoke(xirvik,
-                         ('rtorrent', 'add', '-H', 'machine.com', str(Path.home()))).exit_code == 0
+    run = runner.invoke(xirvik, ('rtorrent', 'add', '-H', 'machine.com', str(Path.home())))
+    assert run.exit_code == 0
+    assert not run.output
     assert not torrent.is_file()
     assert route.call_count == 1
 
 
-def test_start_torrents_error_uploading(runner: CliRunner, niquests_mock: MockRouter,
-                                        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_start_torrents_error_uploading(login_route: MockRoute, runner: CliRunner,
+                                        niquests_mock: MockRouter, tmp_path: Path,
+                                        monkeypatch: pytest.MonkeyPatch) -> None:
     netrc = tmp_path / '.netrc'
     netrc.write_text('machine machine.com login some_name password pass\n')
     monkeypatch.setenv('HOME', str(tmp_path))
@@ -80,7 +87,8 @@ def test_start_torrents_error_uploading(runner: CliRunner, niquests_mock: MockRo
     assert route.call_count == 1
 
 
-def test_start_torrents_start_stopped(runner: CliRunner, niquests_mock: MockRouter, tmp_path: Path,
+def test_start_torrents_start_stopped(login_route: MockRoute, runner: CliRunner,
+                                      niquests_mock: MockRouter, tmp_path: Path,
                                       monkeypatch: pytest.MonkeyPatch) -> None:
     netrc = tmp_path / '.netrc'
     netrc.write_text('machine machine.com login some_name password pass\n')
@@ -88,8 +96,10 @@ def test_start_torrents_start_stopped(runner: CliRunner, niquests_mock: MockRout
     torrent = tmp_path / 'a.torrent'
     torrent.write_text('')
     route = niquests_mock.post('https://machine.com:443/rtorrent/php/addtorrent.php?').respond()
-    assert runner.invoke(xirvik, ('rtorrent', 'add', '--start-stopped', '-d', '-H', 'machine.com',
-                                  str(Path.home()))).exit_code == 0
+    run = runner.invoke(
+        xirvik, ('rtorrent', 'add', '--start-stopped', '-d', '-H', 'machine.com', str(Path.home())))
+    assert run.exit_code == 0
+    assert 'Uploading torrent a.torrent as `a.torrent-' in run.output
     assert route.call_count == 1
     assert not torrent.is_file()
     body = route.calls[0].request.body
@@ -97,8 +107,8 @@ def test_start_torrents_start_stopped(runner: CliRunner, niquests_mock: MockRout
     assert b'name="torrents_start_stopped"\r\n\r\non\r\n' in body
 
 
-def test_add_ftp_user(runner: CliRunner, niquests_mock: MockRouter, tmp_path: Path,
-                      monkeypatch: pytest.MonkeyPatch) -> None:
+def test_add_ftp_user(login_route: MockRoute, runner: CliRunner, niquests_mock: MockRouter,
+                      tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     netrc = tmp_path / '.netrc'
     netrc.write_text('machine machine.com login some_name password pass\n')
     monkeypatch.setenv('HOME', str(tmp_path))
@@ -109,8 +119,8 @@ def test_add_ftp_user(runner: CliRunner, niquests_mock: MockRouter, tmp_path: Pa
     assert route.call_count == 1
 
 
-def test_add_ftp_user_error(runner: CliRunner, niquests_mock: MockRouter, tmp_path: Path,
-                            monkeypatch: pytest.MonkeyPatch) -> None:
+def test_add_ftp_user_error(login_route: MockRoute, runner: CliRunner, niquests_mock: MockRouter,
+                            tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     netrc = tmp_path / '.netrc'
     netrc.write_text('machine machine.com login some_name password pass\n')
     monkeypatch.setenv('HOME', str(tmp_path))
@@ -121,8 +131,8 @@ def test_add_ftp_user_error(runner: CliRunner, niquests_mock: MockRouter, tmp_pa
     assert route.call_count == 1
 
 
-def test_delete_ftp_user(runner: CliRunner, niquests_mock: MockRouter, tmp_path: Path,
-                         monkeypatch: pytest.MonkeyPatch) -> None:
+def test_delete_ftp_user(login_route: MockRoute, runner: CliRunner, niquests_mock: MockRouter,
+                         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     netrc = tmp_path / '.netrc'
     netrc.write_text('machine machine.com login some_name password pass\n')
     monkeypatch.setenv('HOME', str(tmp_path))
@@ -133,8 +143,8 @@ def test_delete_ftp_user(runner: CliRunner, niquests_mock: MockRouter, tmp_path:
     assert route.call_count == 1
 
 
-def test_delete_ftp_user_error(runner: CliRunner, niquests_mock: MockRouter, tmp_path: Path,
-                               monkeypatch: pytest.MonkeyPatch) -> None:
+def test_delete_ftp_user_error(login_route: MockRoute, runner: CliRunner, niquests_mock: MockRouter,
+                               tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     netrc = tmp_path / '.netrc'
     netrc.write_text('machine machine.com login some_name password pass\n')
     monkeypatch.setenv('HOME', str(tmp_path))
@@ -145,8 +155,8 @@ def test_delete_ftp_user_error(runner: CliRunner, niquests_mock: MockRouter, tmp
     assert route.call_count == 1
 
 
-def test_list_ftp_users(runner: CliRunner, niquests_mock: MockRouter, tmp_path: Path,
-                        monkeypatch: pytest.MonkeyPatch) -> None:
+def test_list_ftp_users(login_route: MockRoute, runner: CliRunner, niquests_mock: MockRouter,
+                        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     netrc = tmp_path / '.netrc'
     netrc.write_text('machine machine.com login some_name password pass\n')
     monkeypatch.setenv('HOME', str(tmp_path))
@@ -167,8 +177,8 @@ def test_list_ftp_users(runner: CliRunner, niquests_mock: MockRouter, tmp_path: 
     assert '/some_dir' in run.output
 
 
-def test_list_ftp_users_error(runner: CliRunner, niquests_mock: MockRouter, tmp_path: Path,
-                              monkeypatch: pytest.MonkeyPatch) -> None:
+def test_list_ftp_users_error(login_route: MockRoute, runner: CliRunner, niquests_mock: MockRouter,
+                              tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     netrc = tmp_path / '.netrc'
     netrc.write_text('machine machine.com login some_name password pass\n')
     monkeypatch.setenv('HOME', str(tmp_path))
@@ -176,8 +186,8 @@ def test_list_ftp_users_error(runner: CliRunner, niquests_mock: MockRouter, tmp_
     assert runner.invoke(xirvik, ('ftp', 'list-users', '-H', 'machine.com')).exit_code != 0
 
 
-def test_authorize_ip(runner: CliRunner, niquests_mock: MockRouter, tmp_path: Path,
-                      monkeypatch: pytest.MonkeyPatch) -> None:
+def test_authorize_ip(login_route: MockRoute, runner: CliRunner, niquests_mock: MockRouter,
+                      tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     netrc = tmp_path / '.netrc'
     netrc.write_text('machine machine.com login some_name password pass\n')
     monkeypatch.setenv('HOME', str(tmp_path))
@@ -187,8 +197,8 @@ def test_authorize_ip(runner: CliRunner, niquests_mock: MockRouter, tmp_path: Pa
     assert route.call_count == 1
 
 
-def test_authorize_ip_error(runner: CliRunner, niquests_mock: MockRouter, tmp_path: Path,
-                            monkeypatch: pytest.MonkeyPatch) -> None:
+def test_authorize_ip_error(login_route: MockRoute, runner: CliRunner, niquests_mock: MockRouter,
+                            tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     netrc = tmp_path / '.netrc'
     netrc.write_text('machine machine.com login some_name password pass\n')
     monkeypatch.setenv('HOME', str(tmp_path))

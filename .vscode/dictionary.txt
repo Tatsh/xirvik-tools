@@ -4,7 +4,6 @@ alist
 anchore
 annots
 anyio
-apost
 appdir
 appimage
 appinfo
@@ -194,6 +193,7 @@ unidecode
 urllib
 urlopen
 urlretrieve
+userpanel
 userprofile
 vendored
 venv
