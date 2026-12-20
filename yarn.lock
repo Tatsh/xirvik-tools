@@ -628,9 +628,9 @@ __metadata:
   linkType: hard
 
 "@streetsidesoftware/auto-resolve-map@npm:^1.0.0":
-  version: 1.0.0
-  resolution: "@streetsidesoftware/auto-resolve-map@npm:1.0.0"
-  checksum: 10c0/491fb4945a460d87a7d885f1445afb9c5c6753e6758eeee879b6ad50a1ce6a658be962f34543db70cdc903fbd5b9f3d579b1c766ecc12a69efa629dd3090d119
+  version: 1.0.1
+  resolution: "@streetsidesoftware/auto-resolve-map@npm:1.0.1"
+  checksum: 10c0/eeb1ebdb7f1e6676035ea3196f4559249c831989daefd66fb80a3e265ba22be2563d0fdabeefca12263bb79581c0b1fa0c4a707663a52f2558c72ba3801d32e6
   languageName: node
   linkType: hard
 
@@ -1445,11 +1445,11 @@ __metadata:
   linkType: hard
 
 "linkify-it@npm:^6.1.0":
-  version: 6.1.0
-  resolution: "linkify-it@npm:6.1.0"
+  version: 6.1.1
+  resolution: "linkify-it@npm:6.1.1"
   dependencies:
     uc.micro: "npm:^3.0.0"
-  checksum: 10c0/9b2b25244088dc345698fae7d3801c505f001dd0fa052298236bbc49f34e9c744ea73b53801635909a6a411e3b046074b13047aba47b72e26922114a89fea691
+  checksum: 10c0/c45e04672edbef85d7c8592cf11f097bcfd1d7a7ac2988cf9824391d902c745a66d7ea5d3da705c4dba5bbb63674c6fb8fd7314e685bcd6f054925e484677a4b
   languageName: node
   linkType: hard
 
@@ -2076,9 +2076,9 @@ __metadata:
   linkType: hard
 
 "tar@npm:^8.0.2":
-  version: 8.1.7
-  resolution: "tar@npm:8.1.7"
-  checksum: 10c0/58a86ff76dc84a473b10fda1b42e1c52cf7813e48740ae864fe0468946f02cdab782a6cd1915d421b3a1ab23b3248bf62915ebcf22a843d50c17a8c4f117aa66
+  version: 8.1.8
+  resolution: "tar@npm:8.1.8"
+  checksum: 10c0/e32426b6256d49d1247b6c0c9b641252d475281a4cbde9e9addba5049c18336747b7bbf2a30a17672f7247557584f8ba2599b14463aa9eaaab402930a1a038d5
   languageName: node
   linkType: hard
 
